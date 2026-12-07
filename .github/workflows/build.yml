@@ -1,0 +1,229 @@
+# 公开仓构建（放到公开仓 .github/workflows/build.yml）
+#
+# 由 scripts/github-split/publish-public.sh 自动写入，不要手改公开仓里的副本。
+#
+# 公开仓只有可公开的 Flutter 壳；敏感源码在私有仓，由 secrets.PRIVATE_TOKEN 拉取后覆盖。
+# 分钟按本仓库（公开仓）计。
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "windows | macos | linux | android | all"
+        required: true
+        default: "windows"
+      arch:
+        description: "all | 单个架构（windows/linux: amd64,arm64；macos: universal,arm64,x64；android: arm64,arm,amd64）"
+        required: true
+        default: "all"
+      site:
+        description: "lufei | mitu"
+        required: true
+        default: "lufei"
+      tag:
+        description: "发布 tag（留空只出产物）"
+        required: false
+        default: ""
+      ref:
+        description: "私有仓分支/tag/提交 SHA"
+        required: false
+        default: "sync/v0.9.5"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -e
+          case "$PLATFORM:$ARCH" in
+            all:all)      M='[{"platform":"windows","os":"windows-latest","arch":"amd64","label":"win-x64","channel":"stable"},{"platform":"windows","os":"windows-11-arm","arch":"arm64","label":"win-arm64","channel":"master"},{"platform":"linux","os":"ubuntu-22.04","arch":"amd64","label":"linux-x64","channel":"stable"},{"platform":"linux","os":"ubuntu-24.04-arm","arch":"arm64","label":"linux-arm64","channel":"master"},{"platform":"macos","os":"macos-15","arch":"universal","label":"macos-universal","channel":"stable"},{"platform":"android","os":"ubuntu-latest","arch":"arm64","label":"android-arm64-v8a","channel":"stable"},{"platform":"android","os":"ubuntu-latest","arch":"arm","label":"android-armeabi-v7a","channel":"stable"},{"platform":"android","os":"ubuntu-latest","arch":"amd64","label":"android-x86_64","channel":"stable"}]' ;;
+            windows:all)  M='[{"platform":"windows","os":"windows-latest","arch":"amd64","label":"win-x64","channel":"stable"}]' ;;
+            windows:*)    M="[{\"platform\":\"windows\",\"os\":\"windows-latest\",\"arch\":\"$ARCH\",\"label\":\"win\",\"channel\":\"stable\"}]" ;;
+            linux:all)    M='[{"platform":"linux","os":"ubuntu-22.04","arch":"amd64","label":"linux-x64","channel":"stable"}]' ;;
+            linux:*)      M="[{\"platform\":\"linux\",\"os\":\"ubuntu-22.04\",\"arch\":\"$ARCH\",\"label\":\"linux\",\"channel\":\"stable\"}]" ;;
+            macos:all)    M='[{"platform":"macos","os":"macos-15","arch":"universal","label":"macos-universal","channel":"stable"}]' ;;
+            macos:*)      M="[{\"platform\":\"macos\",\"os\":\"macos-15\",\"arch\":\"$ARCH\",\"label\":\"macos\",\"channel\":\"stable\"}]" ;;
+            android:all)  M='[{"platform":"android","os":"ubuntu-latest","arch":"arm64","label":"android-arm64-v8a","channel":"stable"},{"platform":"android","os":"ubuntu-latest","arch":"arm","label":"android-armeabi-v7a","channel":"stable"},{"platform":"android","os":"ubuntu-latest","arch":"amd64","label":"android-x86_64","channel":"stable"}]' ;;
+            android:*)    M="[{\"platform\":\"android\",\"os\":\"ubuntu-latest\",\"arch\":\"$ARCH\",\"label\":\"android\",\"channel\":\"stable\"}]" ;;
+            *) echo "unsupported platform/arch: $PLATFORM:$ARCH"; exit 1 ;;
+          esac
+          echo "matrix={\"include\":$M}" >> "$GITHUB_OUTPUT"
+
+      - name: Reset release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -e
+          REPO="${{ github.repository_owner }}/Client-Fl-private"
+          gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "auto build $(date -u +%Y-%m-%dT%H:%M:%SZ)" --latest=false
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      GH_OWNER: ${{ github.repository_owner }}
+      APP_PRIVATE: ${{ github.repository_owner }}/Client-Fl-private
+      CORE_PRIVATE: ${{ github.repository_owner }}/Client-Core-private
+    steps:
+      - name: Checkout public
+        uses: actions/checkout@v5
+
+      - name: Overlay private app sources
+        env:
+          TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+          REF: ${{ inputs.ref }}
+        shell: bash
+        run: |
+          set -e
+          URL="https://x-access-token:${TOKEN}@github.com/${APP_PRIVATE}.git"
+          rm -rf /tmp/app-private
+          git -c credential.helper= clone -q "$URL" /tmp/app-private
+          git -C /tmp/app-private fetch -q --depth 1 origin "${REF:-sync/v0.9.5}"
+          git -C /tmp/app-private checkout -q FETCH_HEAD
+          echo "app commit: $(git -C /tmp/app-private rev-parse HEAD)"
+          echo "CORE_SHA=$(git -C /tmp/app-private ls-tree HEAD core/Clash.Meta | awk '{print $3}')" >> "$GITHUB_ENV"
+          echo "PRISM_SHA=$(git -C /tmp/app-private ls-tree HEAD plugins/prism_ui | awk '{print $3}')" >> "$GITHUB_ENV"
+          # Windows runner 没有 rsync，改用 git archive 解包，三平台通用
+          git -C /tmp/app-private archive --format=tar HEAD | tar -x -C .
+          rm -rf /tmp/app-private
+          # 构建脚本开头有 `git checkout -- .`（Gitea 上用来清品牌化残留），
+          # 这里先提交一次，否则它会把 overlay 的内容全部还原回公开仓版本
+          git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -qm "overlay private sources"
+
+      - name: Clone private core
+        env:
+          TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+        shell: bash
+        run: |
+          set -e
+          URL="https://x-access-token:${TOKEN}@github.com/${CORE_PRIVATE}.git"
+          rm -rf core/Clash.Meta
+          git -c credential.helper= clone -q "$URL" core/Clash.Meta
+          git -C core/Clash.Meta checkout -q "$CORE_SHA"
+          echo "core commit: $(git -C core/Clash.Meta rev-parse HEAD)"
+
+      - name: Clone prism_ui
+        shell: bash
+        run: |
+          set -e
+          git -c credential.helper= clone -q "https://github.com/${GH_OWNER}/prism_ui.git" plugins/prism_ui
+          git -C plugins/prism_ui checkout -q "$PRISM_SHA"
+          echo "prism_ui commit: $(git -C plugins/prism_ui rev-parse HEAD)"
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+          cache-dependency-path: |
+            core/Clash.Meta/go.sum
+            core/go.sum
+
+      - name: Setup Android NDK
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -e
+          NDK_VERSION=28.2.13676358
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ -d "$SDK/ndk/$NDK_VERSION" ]; then
+            echo "NDK 已存在: $SDK/ndk/$NDK_VERSION"
+          else
+            # NDK 不需要接受许可，直接装；`yes |` 会在 sdkmanager 提前退出时触发 SIGPIPE
+            SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$SDKMGR" ] || SDKMGR="$(command -v sdkmanager)"
+            "$SDKMGR" "ndk;$NDK_VERSION" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.1"
+          channel: ${{ matrix.channel }}
+
+      - name: Setup Xcode
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -e
+          sudo xcode-select -s /Applications/Xcode_26.3.app 2>/dev/null \
+            || sudo xcode-select -s /Applications/Xcode_26.2.app
+          xcodebuild -version
+
+      - name: Install Python deps
+        shell: bash
+        run: |
+          set -e
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          # PEP 668：Homebrew / Ubuntu 24.04 的系统 Python 需要 --break-system-packages
+          "$PY" -m pip install --quiet --disable-pip-version-check pyyaml 2>/dev/null \
+            || "$PY" -m pip install --quiet --disable-pip-version-check \
+                 --break-system-packages pyyaml
+
+      - name: Build
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+        run: |
+          set -e
+          flutter pub get
+          case "${{ matrix.platform }}" in
+            windows) bash scripts/ci/build-windows.sh "${{ inputs.site }}" "${{ matrix.arch }}" ;;
+            linux)   bash scripts/ci/build-linux.sh   "${{ inputs.site }}" "${{ matrix.arch }}" ;;
+            macos)   bash scripts/ci/build-macos.sh   "${{ inputs.site }}" "${{ matrix.arch }}" ;;
+            android) bash scripts/ci/build-android.sh "${{ inputs.site }}" "${{ matrix.arch }}" ;;
+            *) echo "unknown platform"; exit 1 ;;
+          esac
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.label }}-${{ inputs.site }}
+          path: |
+            dist/
+            dist-release/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload to release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -e
+          shopt -s nullglob
+          files=(dist/* dist-release/*)
+          if [ ${#files[@]} -eq 0 ]; then echo "no artifacts to upload"; exit 1; fi
+          gh release upload "$TAG" "${files[@]}" --repo "${APP_PRIVATE}" --clobber

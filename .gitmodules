@@ -1,0 +1,6 @@
+[submodule "plugins/prism_ui"]
+	path = plugins/prism_ui
+	# 与 core/Clash.Meta 同口径：相对 URL 走 Gitea（父仓库凭据可继承），
+	# CI 与开发机都不再依赖 GitHub。上游仍是 chen08209/prism_ui。
+	url = ../prism_ui.git
+	branch = main
